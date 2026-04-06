@@ -1,0 +1,135 @@
+###############################################################################
+# ECG-Agent — Docker Compose
+#
+# Starts all four services in the correct dependency order.
+# GPU passthrough requires nvidia-container-toolkit on the host.
+#
+# Usage:
+#   docker compose up           # foreground, all services
+#   docker compose up -d        # detached
+#   docker compose logs -f ui   # tail a specific service
+#   docker compose down         # stop and remove containers
+#
+# One-time setup before first run:
+#   python ecg_agent/scripts/build_index.py   # builds data/ artifacts
+#
+# Environment variables (override via .env file or shell exports):
+#   CARDIOFM_CKPT  — path to the pretrained checkpoint
+#   ECG_AGENT_DATA — path to the data/ directory (faiss_index.bin, index_lookup.pkl)
+###############################################################################
+
+version: "3.9"
+
+x-gpu-common: &gpu-common
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu]
+
+x-base-env: &base-env
+  PYTHONPATH: /workspace/new_uncertanity:/workspace
+  CARDIOFM_CKPT: /workspace/new_uncertanity/uncertainty_75_output/checkpoint-best.pth
+  ECG_AGENT_DATA: /workspace/ecg_agent/data
+
+services:
+
+  # ── 1. vLLM — LLM inference server ────────────────────────────────────────
+  vllm:
+    image: vllm/vllm-openai:latest
+    <<: *gpu-common
+    ports:
+      - "8000:8000"
+    volumes:
+      - ${HF_HOME:-~/.cache/huggingface}:/root/.cache/huggingface
+    command: >
+      --model Qwen/Qwen2.5-7B-Instruct
+      --host 0.0.0.0
+      --port 8000
+      --enable-auto-tool-choice
+      --tool-call-parser hermes
+      --max-model-len 8192
+      --dtype bfloat16
+      --gpu-memory-utilization 0.6
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/v1/models"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 120s
+
+  # ── 2. Encoder MCP server — CardioFM ViT on GPU ───────────────────────────
+  encoder:
+    build:
+      context: ..
+      dockerfile: ecg_agent/Dockerfile
+    <<: *gpu-common
+    ports:
+      - "8001:8001"
+    volumes:
+      - /scratch/lpanch2/MERL_ECGMAE:/workspace
+    working_dir: /workspace
+    environment:
+      <<: *base-env
+    command: >
+      python ecg_agent/mcp_servers/encoder_server.py
+      --transport http
+      --port 8001
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/mcp/"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 60s
+
+  # ── 3. RAG MCP server — FAISS index ───────────────────────────────────────
+  rag:
+    build:
+      context: ..
+      dockerfile: ecg_agent/Dockerfile
+    ports:
+      - "8002:8002"
+    volumes:
+      - /scratch/lpanch2/MERL_ECGMAE:/workspace
+    working_dir: /workspace
+    environment:
+      <<: *base-env
+    command: >
+      python ecg_agent/mcp_servers/rag_server.py
+      --transport http
+      --port 8002
+    depends_on:
+      encoder:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8002/mcp/"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 30s
+
+  # ── 4. Gradio Web UI ───────────────────────────────────────────────────────
+  ui:
+    build:
+      context: ..
+      dockerfile: ecg_agent/Dockerfile
+    ports:
+      - "7860:7860"
+    volumes:
+      - /scratch/lpanch2/MERL_ECGMAE:/workspace
+    working_dir: /workspace
+    environment:
+      <<: *base-env
+      ENCODER_MCP_URL: http://encoder:8001/mcp/
+      RAG_MCP_URL: http://rag:8002/mcp/
+      VLLM_API_BASE: http://vllm:8000/v1
+    command: python ecg_agent/ui/app.py
+    depends_on:
+      vllm:
+        condition: service_healthy
+      encoder:
+        condition: service_healthy
+      rag:
+        condition: service_healthy

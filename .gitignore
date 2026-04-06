@@ -1,0 +1,30 @@
+# Local data & indexes (large; download or build per README)
+data/
+
+# Run logs
+logs/
+*.out
+*.err
+
+# Gradio TLS material
+.gradio/
+*.pem
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+.env
+.env.*
+
+# IDE
+.idea/
+.vscode/
+
+# OS
+.DS_Store
